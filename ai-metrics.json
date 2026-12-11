@@ -1,18 +1,19 @@
 {
   "projectId": "adhan",
-  "lastUpdated": "2026-12-06",
+  "lastUpdated": "2026-12-10",
   "aiContribution": 92,
   "agents": [
     {
       "name": "Antigravity",
       "provider": "Google DeepMind",
-      "period": "Feb – Apr 2026, May 2026",
+      "period": "Feb – Nov 2026",
       "models": [
         "Gemini 2.5 Flash",
         "Gemini 2.5 Pro",
-        "Gemini 3 Flash"
+        "Gemini 3 Flash",
+        "Gemini 3.8 Flash"
       ],
-      "tokens": 1306992,
+      "tokens": 13290057,
       "role": "v1–v2 architecture & edge automation"
     },
     {
@@ -29,18 +30,20 @@
     {
       "name": "Claude Code",
       "provider": "Anthropic",
-      "period": "May 2026 – Present",
+      "period": "May – Oct 2026",
       "models": [
         "Claude Opus 4.8",
         "Claude Opus 4.7",
-        "Claude Fable 5"
+        "Claude Fable 5",
+        "Claude Opus 5",
+        "Claude Opus 5.5"
       ],
-      "tokens": 438972981,
+      "tokens": 998737096,
       "role": "Edge-AI assistant tuning & Chrome extension build"
     }
   ],
-  "totalTokens": 440479973,
-  "totalCommits": 337,
+  "totalTokens": 1012227153,
+  "totalCommits": 338,
   "linesOfCode": 16733,
   "devCycleDays": 56,
   "manualEstimateDays": 168,
@@ -50,5 +53,8 @@
   "afterAI": "Zero-touch IoT orchestration system",
   "microservices": 10,
   "tests": 167,
-  "testSuites": 13
+  "testSuites": 13,
+  "tokensLastUpdated": "2026-12-10",
+  "mergedPRs": 49,
+  "totalPRs": 50
 }
