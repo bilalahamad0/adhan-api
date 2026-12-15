@@ -657,6 +657,9 @@ class PlaybackLogger {
         cacheHit: e.cacheHit,
         auditResult: e.auditResult,
         usedFallback: e.usedFallback,
+        // The dashboard's failed cell prints this (e.g. DISK_FULL); without it
+        // a failed prayer showed only a red ✗ with no cause.
+        failureReason: e.failureReason || null,
       };
     }
 
