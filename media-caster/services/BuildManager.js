@@ -333,7 +333,23 @@ class BuildManager {
 
   async writeBuildInfo(record) {
     if (!this.fs.existsSync(this.dataDir)) this.fs.mkdirSync(this.dataDir, { recursive: true });
-    this.fs.writeFileSync(this._buildInfoPath, JSON.stringify(record, null, 2));
+    this._writeBuildInfoFile(record);
+  }
+
+  /**
+   * Temp file + rename: a failed write keeps the previous build-info.json.
+   * A plain writeFileSync on a full disk (2026-12-14) left it 0 bytes, so
+   * /health reported "unmanaged".
+   */
+  _writeBuildInfoFile(record) {
+    const tmp = `${this._buildInfoPath}.tmp`;
+    try {
+      this.fs.writeFileSync(tmp, JSON.stringify(record, null, 2));
+      this.fs.renameSync(tmp, this._buildInfoPath);
+    } catch (e) {
+      try { this.fs.unlinkSync(tmp); } catch (_) { /* ignore */ }
+      throw e;
+    }
   }
 
   readBuildInfo() {
@@ -645,7 +661,12 @@ class BuildManager {
     // no-update cycle retries.
     if (result.reloadFailures) merged.pendingReload = result.reloadFailures.map((f) => f.app);
     if (this.fs.existsSync(this.dataDir) === false) this.fs.mkdirSync(this.dataDir, { recursive: true });
-    this.fs.writeFileSync(this._buildInfoPath, JSON.stringify(merged, null, 2));
+    try {
+      this._writeBuildInfoFile(merged);
+    } catch (e) {
+      // Still publish below: a full disk is exactly when the banner matters.
+      this.log(`[BuildManager] Could not write build-info.json: ${e.message}`);
+    }
     if (this.firestoreSync && typeof this.firestoreSync.publishBuildInfo === 'function') {
       try { await this.firestoreSync.publishBuildInfo(merged); }
       catch (e) { this.log(`[BuildManager] publishBuildInfo (failure) error: ${e.message}`); }

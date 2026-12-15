@@ -7,6 +7,8 @@ const PlaybackLogger = require('./services/PlaybackLogger');
 const FirestoreSync = require('./services/FirestoreSync');
 const PushNotifier = require('./services/PushNotifier');
 const PrayerScheduleStore = require('./services/PrayerScheduleStore');
+const HostHealth = require('./services/HostHealth');
+const PrayerVerifier = require('./services/PrayerVerifier');
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 
 // --- CRASH DIAGNOSTICS (Production Stability) ---
@@ -128,6 +130,30 @@ const scheduler = new CoreScheduler(
   // the Maghrib+5 next-day publish for the new Maghrib.
   { onScheduleChanged: () => firestoreSync.republishTodaySchedule() }
 );
+
+// Post-adhan verifier + host health: confirms each Adhan played, fixes the
+// cause (disk, stuck run, missing asset, schedule) and re-casts in the window,
+// with phone alerts and a dashboard banner. Construction has no side effects;
+// start() (below, after the first schedule) begins the health ticks.
+const hostHealth = new HostHealth({
+  dataDir: playbackDataDir,
+  repoRoot: path.join(__dirname, '..'),
+  activeRuns: () => [...scheduler.activeRuns],
+  log: (msg) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`),
+});
+const verifier = new PrayerVerifier({
+  scheduler,
+  playbackLogger,
+  hostHealth,
+  pushNotifier,
+  firestoreSync,
+  media,
+  config: CONFIG,
+  dataDir: playbackDataDir,
+  repoRoot: path.join(__dirname, '..'),
+  audioDir: path.join(__dirname, 'audio'),
+});
+scheduler.attachVerifier(verifier);
 
 async function bootSystem() {
   console.log('🚀 Booting Adhan System...');
@@ -488,6 +514,7 @@ async function bootSystem() {
       './services/PlaybackLogger', './services/FirestoreSync', './services/ScheduleService',
       './services/CastService', './services/DiscoveryService',
       './services/BuildManager', './services/SmokeRunner',
+      './services/HostHealth', './services/PrayerVerifier',
       // SecurityService pulls in semver, a production dependency the Pi only
       // gets via `npm ci --omit=dev` — catch a missing one here, not at midnight.
       './services/SecurityService',
@@ -627,6 +654,11 @@ async function bootSystem() {
   }
 
   await refreshScheduleAndPublishFirestore();
+
+  // Not in the hermetic test modes: they exit after their checks.
+  if (!process.argv.includes('--system-test') && !process.argv.includes('--test')) {
+    verifier.start().catch((e) => console.error('[boot] Verifier start failed:', e.message));
+  }
 
   // Daily refresh at civil midnight in prayer timezone (avoids OS-local vs TIMEZONE skew around DST).
   const schedule = require('node-schedule');

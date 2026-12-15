@@ -72,28 +72,42 @@ class PushNotifier {
    *   scheduled Adhan time label (e.g. "8:31 PM") shown in the notification.
    */
   async notifyPrayer(prayerName, opts = {}) {
-    if (!this._enabled) return;
+    const time = opts.time ? String(opts.time).trim() : '';
+    const body = opts.body || (time
+      ? `It’s time for ${prayerName} prayer (${time}).`
+      : `It’s time for ${prayerName} prayer.`);
+    return this._sendToAll({
+      title: time ? `${prayerName} • Adhan • ${time}` : `${prayerName} • Adhan`,
+      body,
+      tag: `adhan-${String(prayerName).toLowerCase()}`,
+      url: opts.url || DASHBOARD_URL,
+    }, prayerName);
+  }
+
+  /**
+   * Operational alert (a missed Adhan, its cause and the auto-fix, low disk).
+   * Same delivery and guarantees as notifyPrayer: never rejects. A distinct
+   * `tag` keeps it from replacing the prayer notification on the phone.
+   * Resolves to the number of devices reached.
+   */
+  async notifyAlert({ title, body, tag = 'adhan-ops', url } = {}) {
+    if (!title) return 0;
+    return this._sendToAll({ title, body: body || '', tag, url: url || DASHBOARD_URL }, `alert:${tag}`);
+  }
+
+  async _sendToAll(message, label) {
+    if (!this._enabled) return 0;
     try {
       const db = this._initDb();
-      if (!db) return;
+      if (!db) return 0;
 
       const snap = await db.collection(this._collection).get();
       if (snap.empty) {
         console.log('[PushNotifier] No push subscriptions to notify.');
-        return;
+        return 0;
       }
 
-      const time = opts.time ? String(opts.time).trim() : '';
-      const body = opts.body || (time
-        ? `It’s time for ${prayerName} prayer (${time}).`
-        : `It’s time for ${prayerName} prayer.`);
-
-      const payload = JSON.stringify({
-        title: time ? `${prayerName} • Adhan • ${time}` : `${prayerName} • Adhan`,
-        body,
-        tag: `adhan-${String(prayerName).toLowerCase()}`,
-        url: opts.url || DASHBOARD_URL,
-      });
+      const payload = JSON.stringify(message);
 
       let sent = 0;
       let pruned = 0;
@@ -117,9 +131,11 @@ class PushNotifier {
         }
       }));
 
-      console.log(`[PushNotifier] ${prayerName}: pushed to ${sent} device(s)${pruned ? `, pruned ${pruned} expired` : ''}.`);
+      console.log(`[PushNotifier] ${label}: pushed to ${sent} device(s)${pruned ? `, pruned ${pruned} expired` : ''}.`);
+      return sent;
     } catch (e) {
-      console.error('[PushNotifier] notifyPrayer error (non-fatal):', e.message);
+      console.error(`[PushNotifier] ${label} send error (non-fatal):`, e.message);
+      return 0;
     }
   }
 }

@@ -72,6 +72,11 @@ class CoreScheduler {
         this.auditPlayback = this.auditPlayback.bind(this);
         this.sessionStatus = new Map();
         this.activeRuns = new Set();
+        // prayer -> ms the current run took its activeRuns slot (for the
+        // verifier's stuck-run check). Overwritten per run, never needs clearing.
+        this._runStartedAt = new Map();
+        // PrayerVerifier (attachVerifier): post-adhan check + auto-remediation.
+        this.verifier = null;
         this._scheduledJobs = [];
         // { date, times: { Fajr: 'HH:mm', ..., Sunrise } } the current jobs were armed for.
         this._armed = null;
@@ -83,6 +88,25 @@ class CoreScheduler {
         this._pendingRetriesPath = (playbackLogger && playbackLogger.dataDir)
             ? path.join(playbackLogger.dataDir, 'pending-retries.json')
             : path.join(__dirname, '..', '.pending-retries.json');
+    }
+
+    /**
+     * Attaches the post-adhan verifier. _armToday then arms its check at
+     * T+verifyAfterMs for every prayer, and each preflight asks its host
+     * health for disk headroom before encoding.
+     */
+    attachVerifier(verifier) {
+        this.verifier = verifier || null;
+    }
+
+    /**
+     * Frees a run's slot and marks it failed. Used when a run died without
+     * cleaning up after itself (the verifier's stuck-run remediation).
+     */
+    releaseRun(prayerName, status = 'FAILED') {
+        const had = this.activeRuns.delete(prayerName);
+        if (had) this.sessionStatus.set(prayerName, status);
+        return had;
     }
 
     _readCastCache() {
@@ -556,6 +580,20 @@ class CoreScheduler {
                 schedule.scheduleJob(auditTime.toJSDate(), () => this.auditPlayback(prayer, audioFile)),
             );
 
+            // Post-adhan verifier: confirms the Adhan actually played, diagnoses
+            // and fixes the cause when it did not, and re-casts inside the window.
+            let verifyTime = null;
+            if (this.verifier) {
+                verifyTime = scheduleTime.plus({ milliseconds: this.verifier.verifyAfterMs });
+                this._scheduledJobs.push(
+                    schedule.scheduleJob(verifyTime.toJSDate(), () => {
+                        Promise.resolve()
+                            .then(() => this.verifier.verify(prayer, { audioFile, scheduleTime, todayEntry }))
+                            .catch((e) => log(`❌ Verifier crashed for ${prayer}: ${e.message}`));
+                    }),
+                );
+            }
+
             // Push notification fires AT the scheduled prayer time (not 5 min
             // early like the cast preflight), so the alert matches the Adhan.
             const scheduledTimeLabel = scheduleTime.toFormat('h:mm a');
@@ -569,7 +607,7 @@ class CoreScheduler {
             );
 
             const recheck = this._armRevalidation(today, prayer, scheduleTime, now);
-            log(`   - ${prayer}: ${timeStr} (Trigger: ${triggerTime.toFormat('h:mm:ss a')}, Audit: ${auditTime.toFormat('h:mm:ss a')}${recheck ? `, Recheck: ${recheck.toFormat('h:mm:ss a')}` : ''})`);
+            log(`   - ${prayer}: ${timeStr} (Trigger: ${triggerTime.toFormat('h:mm:ss a')}, Audit: ${auditTime.toFormat('h:mm:ss a')}${verifyTime ? `, Verify: ${verifyTime.toFormat('h:mm:ss a')}` : ''}${recheck ? `, Recheck: ${recheck.toFormat('h:mm:ss a')}` : ''})`);
         });
 
         const previousSunrise = previous ? previous.Sunrise || null : null;
@@ -1107,9 +1145,29 @@ class CoreScheduler {
     castSunrise(timeLabel = '') { return this.castScene('sunrise', timeLabel); }
 
     /**
+     * Runs one prayer's cast sequence. Never rejects: an unexpected throw
+     * releases the run and records the failure, so a crash can no longer leave
+     * the prayer stuck in activeRuns (on 2026-12-14 a throw from the failure
+     * logger left Fajr "in progress" all day and blocked every later check).
+     *
+     * opts.recovery: a re-cast by the verifier; its completion is RECOVERED.
+     */
+    async executePreFlightAndCast(prayerName, audioFileName, targetTimeObj, scheduleEntry = null, opts = {}) {
+        try {
+            return await this._runPreFlightAndCast(prayerName, audioFileName, targetTimeObj, scheduleEntry, opts || {});
+        } catch (e) {
+            this.log(`❌ ${prayerName}: cast sequence crashed (${e && e.message}); run released for recovery.`);
+            this.releaseRun(prayerName, 'FAILED');
+            try {
+                if (this.playbackLogger) this.playbackLogger.recordFailed(prayerName, 'INTERNAL_ERROR');
+            } catch (_) { /* the logger never throws; belt and braces */ }
+        }
+    }
+
+    /**
      * 1:1 LEGACY STRUCTURAL PORT (NO SERVICES, NO CLASSES, NO LEAKS)
      */
-    async executePreFlightAndCast(prayerName, audioFileName, targetTimeObj, scheduleEntry = null) {
+    async _runPreFlightAndCast(prayerName, audioFileName, targetTimeObj, scheduleEntry = null, opts = {}) {
         const log = this.log;
         if (process.env.SMOKE_DRY_RUN === '1') {
             log(`🛑 SMOKE_DRY_RUN active: refusing to cast ${prayerName}`);
@@ -1144,8 +1202,9 @@ class CoreScheduler {
         }
 
         this.activeRuns.add(prayerName);
+        this._runStartedAt.set(prayerName, Date.now());
 
-        log(`🚀 TRIGGER: ${prayerName} Time! Starting sequence...`);
+        log(`🚀 TRIGGER: ${prayerName} Time! Starting sequence...${opts.recovery ? ' (verifier recovery)' : ''}`);
 
         // NOTE: the prayer push notification is scheduled separately, AT the
         // actual prayer time (see scheduleToday). It is intentionally NOT sent
@@ -1154,6 +1213,17 @@ class CoreScheduler {
         const scheduledTimeStr = targetTimeObj ? targetTimeObj.toFormat('HH:mm') : null;
         if (this.playbackLogger) {
             this.playbackLogger.startEvent(prayerName, scheduledTimeStr);
+            if (opts.recovery) this.playbackLogger.markRecoveryAttempt(prayerName);
+        }
+
+        // Disk headroom before encoding (the encode writes ~40-90 MB). Frees
+        // space when it is low; never blocks the cast for long.
+        if (this.verifier && this.verifier.hostHealth) {
+            try {
+                await this.verifier.hostHealth.ensureHeadroom({ reason: `${prayerName} preflight` });
+            } catch (e) {
+                log(`⚠️ Disk headroom check failed: ${e.message}`);
+            }
         }
 
         const CONFIG = this.config;
@@ -1166,6 +1236,14 @@ class CoreScheduler {
         const imgPath = path.join(__dirname, '..', '..', 'images', 'generated', 'current_dashboard.jpg');
 
         this.sessionStatus.set(prayerName, 'GENERATING');
+
+        // Set when the generated video can't be used; the cast then plays the
+        // pre-rendered fallback_adhan.mp4 (which needs no disk writes). Kept in
+        // a local: the session status moves on to WAITING before the cast URL
+        // is chosen, so a 'RECOVERING' status never reached it and the fallback
+        // was never actually cast.
+        let useFallback = false;
+        const fallbackPath = path.join(__dirname, '..', '..', 'images', 'fallback_adhan.mp4');
 
         try {
             const today = DateTime.now().setZone(CONFIG.timezone);
@@ -1267,39 +1345,38 @@ class CoreScheduler {
                     this.playbackLogger.recordEncodingFailed(prayerName, 'SHORT_VIDEO');
                     this.playbackLogger.recordUsedFallback(prayerName);
                 }
-                const fallbackPath = path.join(__dirname, '..', '..', 'images', 'fallback_adhan.mp4');
                 if (!fs.existsSync(fallbackPath)) {
                     log('❌ Hard Failure: Fallback video missing.');
                     if (this.playbackLogger) this.playbackLogger.recordFailed(prayerName, 'SHORT_VIDEO');
-                    this.activeRuns.delete(prayerName);
+                    this.releaseRun(prayerName, 'FAILED');
                     return;
                 }
+                useFallback = true;
                 log('🛠️ Smart Reset: Using pre-rendered premium fallback_adhan.mp4');
             } else {
                 log(`✅ Checkpoint 1: Assets Generated (video ${videoDuration ? videoDuration.toFixed(1) + 's' : 'unknown duration'}).`);
             }
             if (this.playbackLogger) this.playbackLogger.recordEncodingComplete(prayerName);
-        } catch (e) { 
-            if (e.message.includes('SMART_RECOVERY')) {
-                log(`⚠️ ${e.message}`);
-                if (this.playbackLogger) {
-                    this.playbackLogger.recordEncodingFailed(prayerName, 'ENCODING_TIMEOUT');
-                    this.playbackLogger.recordUsedFallback(prayerName);
-                }
-                const fallbackPath = path.join(__dirname, '..', '..', 'images', 'fallback_adhan.mp4');
-                if (fs.existsSync(fallbackPath)) {
-                    log('🛠️ Smart Reset: Using pre-rendered premium fallback_adhan.mp4');
-                } else {
-                    log('❌ Hard Failure: Fallback video missing.');
-                    if (this.playbackLogger) this.playbackLogger.recordFailed(prayerName, 'ENCODING_TIMEOUT');
-                    this.activeRuns.delete(prayerName);
-                    return;
-                }
+        } catch (e) {
+            // Any generation failure (encode timeout, corrupt audio, a full disk,
+            // a canvas or weather error) falls back to the pre-rendered video
+            // rather than skipping the Adhan. Only a missing fallback is fatal.
+            const smart = e.message.includes('SMART_RECOVERY');
+            const reason = smart ? 'ENCODING_TIMEOUT' : (e.code === 'ENOSPC' ? 'DISK_FULL' : 'GENERATION_FAILED');
+            log(smart ? `⚠️ ${e.message}` : `❌ Generation Failed: ${e.message}`);
+            this.sessionStatus.set(prayerName, 'RECOVERING');
+            if (this.playbackLogger) {
+                this.playbackLogger.recordEncodingFailed(prayerName, reason);
+                this.playbackLogger.recordUsedFallback(prayerName);
+            }
+            if (fs.existsSync(fallbackPath)) {
+                useFallback = true;
+                log('🛠️ Smart Reset: Using pre-rendered premium fallback_adhan.mp4');
             } else {
-                log(`❌ Generation Failed: ${e.message}`);
-                if (this.playbackLogger) this.playbackLogger.recordFailed(prayerName, 'GENERATION_FAILED');
-                this.activeRuns.delete(prayerName);
-                return; 
+                log('❌ Hard Failure: Fallback video missing.');
+                if (this.playbackLogger) this.playbackLogger.recordFailed(prayerName, reason);
+                this.releaseRun(prayerName, 'FAILED');
+                return;
             }
         }
 
@@ -1367,9 +1444,10 @@ class CoreScheduler {
 
         let finalVideoFile = `${prayerName.toLowerCase()}.mp4`;
         const castUrl = `http://${localIp}:${CONFIG.serverPort}/images/generated/${finalVideoFile}?t=${Date.now()}`;
-        const effectiveCastUrl = this.sessionStatus.get(prayerName) === 'RECOVERING' 
+        const effectiveCastUrl = useFallback
             ? `http://${localIp}:${CONFIG.serverPort}/images/fallback_adhan.mp4?t=${Date.now()}`
             : castUrl;
+        if (useFallback) log(`🛟 Casting the pre-rendered fallback video for ${prayerName}.`);
 
         const tvIp = process.env.TV_IP;
         let tvWasPaused = false;
@@ -1817,7 +1895,7 @@ class CoreScheduler {
                 );
                 return;
             }
-            log(`⚠️ Audit: ${prayerName} still in-flight after ${MAX_AUDIT_FOLLOWUPS} follow-ups (state: ${state || 'UNKNOWN'}); deferring to discovery-retry path.`);
+            log(`⚠️ Audit: ${prayerName} still in-flight after ${MAX_AUDIT_FOLLOWUPS} follow-ups (state: ${state || 'UNKNOWN'}); deferring to ${this.verifier ? 'the post-adhan verifier' : 'the discovery-retry path'}.`);
             if (this.playbackLogger) this.playbackLogger.recordAuditResult(prayerName, false);
             return;
         }
@@ -1842,7 +1920,7 @@ class CoreScheduler {
             log(`🚨 AUDIT FAILURE: Speaker is silent during ${prayerName} time. TRIGGERING SMART RECOVERY...`);
             if (this.playbackLogger) this.playbackLogger.recordAuditResult(prayerName, false);
             this.sessionStatus.set(prayerName, 'RECOVERING');
-            this.executePreFlightAndCast(prayerName, audioFileName, null);
+            this.executePreFlightAndCast(prayerName, audioFileName, null, null, { recovery: true });
             finishAudit();
         };
 
