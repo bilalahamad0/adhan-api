@@ -119,4 +119,15 @@ describe('PlaybackLogger: full-disk resilience (2026-12-14 incident)', () => {
     expect(logger.getEvent('Fajr').status).toBe('PLAYED');
     expect(logger.getAllEvents()).toHaveLength(3);
   });
+
+  it('carries each prayer\'s failure reason into the daily summary (dashboard cells)', () => {
+    logger.startEvent('Fajr', '05:57');
+    logger.recordFailed('Fajr', 'DISK_FULL');
+    logger.startEvent('Isha', '18:09');
+    logger.recordCompleted('Isha');
+    const date = logger.getEvent('Fajr').date;
+    const { prayers } = logger.getDailyStats(date);
+    expect(prayers.Fajr).toMatchObject({ status: 'FAILED', failureReason: 'DISK_FULL' });
+    expect(prayers.Isha).toMatchObject({ status: 'PLAYED', failureReason: null });
+  });
 });

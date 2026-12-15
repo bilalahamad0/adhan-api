@@ -901,7 +901,7 @@ function renderPrayerGrid() {
                 <div aria-hidden="true" class="prayer-status-icon ${cls}">${icon}</div>
                 ${pendingDetail ? '<div class="prayer-detail">' + pendingDetail + '</div>' : ''}
                 ${breakdownLine}
-                ${d.usedFallback ? '<div class="prayer-detail" style="color:var(--accent-yellow)">Fallback video (encode)</div>' : ''}
+                ${d.usedFallback ? '<div class="prayer-detail" style="color:var(--accent-yellow)">Fallback video (' + (d.failureReason || 'encode') + ')</div>' : ''}
             </div>`;
     }).join('');
 }
