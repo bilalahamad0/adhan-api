@@ -232,6 +232,11 @@
     <!-- ===================== OPERATIONS TAB ===================== -->
     <div id="tab-ops" class="tab-panel active" role="tabpanel" tabindex="0" aria-labelledby="tabbtn-ops">
 
+        <!-- Adhan Health Banner (meta/health from the Pi's post-adhan verifier) -->
+        <div id="health-banner" role="status" aria-live="polite" style="display:none;margin-bottom:1rem;padding:0.75rem 1rem;border-radius:8px;font-size:0.85rem;line-height:1.4">
+            <span id="health-banner-text"></span>
+        </div>
+
         <!-- Build Failure Banner (hidden unless lastFailure.ts > currentDeployedAt) -->
         <div id="build-banner" style="display:none;margin-bottom:1rem;padding:0.75rem 1rem;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid var(--accent-yellow,#f59e0b);color:var(--accent-yellow,#f59e0b);font-size:0.85rem;line-height:1.4">
             <span id="build-banner-text"></span>
@@ -580,6 +585,14 @@ function attachListeners() {
     );
 
     _listeners.push(
+        db.collection('meta').doc('health')
+            .onSnapshot(function(snap) {
+                _healthDocCache = snap.exists ? snap.data() : null;
+                renderHealthBanner();
+            }, function(err) { console.warn('health listener error:', err.message); })
+    );
+
+    _listeners.push(
         db.collection('meta').doc('build')
             .onSnapshot(function(snap) {
                 _buildCache = snap.exists ? snap.data() : null;
@@ -590,6 +603,60 @@ function attachListeners() {
 }
 
 var _buildCache = null;
+var _healthDocCache = null;
+
+var HEALTH_ISSUE_TEXT = {
+    DISK_FULL: 'disk full', DISK_LOW: 'disk almost full', DATA_DIR_UNWRITABLE: 'data folder not writable',
+    LOG_WRITE_FAILED: 'playback log not saved', STUCK_RUN: 'stuck cast run', SCHEDULE_NOT_ARMED: 'schedule not armed',
+    AUDIO_MISSING: 'audio missing', FALLBACK_MISSING: 'fallback video missing', DEVICE_UNREACHABLE: 'display unreachable'
+};
+
+/**
+ * Red while an Adhan is failing or a critical host issue is open, amber for a
+ * degraded day (fallback video, low disk), hidden when healthy. Today's
+ * incidents only; older ones stay in the history below.
+ */
+function renderHealthBanner() {
+    var el = document.getElementById('health-banner');
+    var txt = document.getElementById('health-banner-text');
+    if (!el || !txt) return;
+    var h = _healthDocCache;
+    if (!h || !h.status || h.status === 'ok') { el.style.display = 'none'; return; }
+    var parts = [];
+    var inc = h.lastIncident;
+    var today = localDateStr(new Date());
+    if (inc && inc.date === today) {
+        var verb = inc.outcome === 'recovering' ? 'did not play — auto-fixing and re-casting'
+            : inc.outcome === 'failed' ? 'MISSED'
+            : inc.outcome === 'degraded' ? 'played the backup video'
+            : inc.outcome === 'recovered' ? 'recovered after auto-fix' : inc.outcome;
+        parts.push(inc.prayer + ' ' + verb + (inc.causeText ? ' (' + inc.causeText + ')' : '') + '.');
+    }
+    var issues = Array.isArray(h.issues) ? h.issues : [];
+    if (issues.length) {
+        parts.push('Pi: ' + issues.map(function(i) {
+            return (HEALTH_ISSUE_TEXT[i.id] || i.id) + (i.detail ? ' (' + i.detail + ')' : '');
+        }).join(', ') + '.');
+    }
+    if (!parts.length) { el.style.display = 'none'; return; }
+    var failing = h.status === 'failing';
+    var color = failing ? 'var(--accent-red)' : 'var(--accent-yellow,#f59e0b)';
+    el.style.background = failing ? 'rgba(248,113,113,0.12)' : 'rgba(245,158,11,0.12)';
+    el.style.border = '1px solid ' + color;
+    el.style.color = color;
+    txt.textContent = (failing ? '⛔ ' : '⚠ ') + parts.join(' ');
+    el.style.display = 'block';
+}
+
+/** True when `hhmm` on today's date is more than `graceMin` minutes ago. */
+function isPastDue(activeDate, hhmm, graceMin) {
+    if (!hhmm || activeDate !== localDateStr(new Date())) return false;
+    var m = String(hhmm).match(/^(\d{1,2}):(\d{2})/);
+    if (!m) return false;
+    var due = new Date();
+    due.setHours(parseInt(m[1], 10), parseInt(m[2], 10) + graceMin, 0, 0);
+    return Date.now() > due.getTime();
+}
 
 function renderBuildBanner() {
     var el = document.getElementById('build-banner');
@@ -773,15 +840,19 @@ function renderPrayerGrid() {
         grid.innerHTML = PRAYERS.map(p => {
             const timeStr = displayedPrayerTime(activeDate, p, dayData);
             const timeDisp = timeStr || '--:--';
-            const detail = timeStr
-                ? 'Scheduled'
-                : (activeDate === localDateStr(new Date()) ? 'Awaiting data' : 'No data');
+            // Past its verify window with nothing recorded: say so instead of "Scheduled".
+            const overdue = isPastDue(activeDate, timeStr, 25);
+            const detail = overdue
+                ? '<span style="color:var(--accent-red);font-weight:600">No record · missed?</span>'
+                : timeStr
+                    ? 'Scheduled'
+                    : (activeDate === localDateStr(new Date()) ? 'Awaiting data' : 'No data');
             const timeColor = timeStr ? 'var(--text)' : 'var(--text-muted)';
             return `
             <div class="prayer-cell">
                 <div class="prayer-name">${p}</div>
                 <div class="prayer-time" style="color:${timeColor}">${timeDisp}</div>
-                <div aria-hidden="true" class="prayer-status-icon pending">&#9711;</div>
+                <div aria-hidden="true" class="prayer-status-icon ${overdue ? 'failed' : 'pending'}">${overdue ? '&#10007;' : '&#9711;'}</div>
                 <div class="prayer-detail">${detail}</div>
             </div>`;
         }).join('');
@@ -793,13 +864,16 @@ function renderPrayerGrid() {
         const timeStr = displayedPrayerTime(activeDate, p, dayData);
         const timeDisp = timeStr || '--:--';
         const timeColor = timeStr ? 'var(--text)' : 'var(--text-muted)';
-        if (!d) return `
+        if (!d) {
+            const overdue = isPastDue(activeDate, timeStr, 25);
+            return `
             <div class="prayer-cell">
                 <div class="prayer-name">${p}</div>
                 <div class="prayer-time" style="color:${timeColor}">${timeDisp}</div>
-                <div aria-hidden="true" class="prayer-status-icon pending">&#9711;</div>
-                <div class="prayer-detail">${timeStr ? 'Pending' : 'No data'}</div>
+                <div aria-hidden="true" class="prayer-status-icon ${overdue ? 'failed' : 'pending'}">${overdue ? '&#10007;' : '&#9711;'}</div>
+                <div class="prayer-detail">${overdue ? '<span style="color:var(--accent-red);font-weight:600">No record · missed?</span>' : (timeStr ? 'Pending' : 'No data')}</div>
             </div>`;
+        }
         const st = (d.status || 'PENDING').toUpperCase();
         const cls = st === 'PLAYED' ? 'played' : st === 'RECOVERED' ? 'recovered' : st === 'FAILED' ? 'failed' : 'pending';
         const icon = st === 'PLAYED' ? '&#10003;' : st === 'RECOVERED' ? '&#8635;' : st === 'FAILED' ? '&#10007;' : '&#9711;';

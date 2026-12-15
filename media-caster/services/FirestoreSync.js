@@ -416,6 +416,54 @@ class FirestoreSync {
   }
 
   /**
+   * Publish host + Adhan health (PrayerVerifier) to meta/health so the
+   * dashboard can show a failure banner. Allow-listed like publishBuildInfo,
+   * and limited to codes and numbers: no hostnames, IPs or env values.
+   */
+  async publishHealth(record) {
+    const db = this._initFirestore();
+    if (!db || !record) return false;
+    const ALLOWED = ['status', 'checkedAt', 'diskFreeMb', 'issues', 'lastIncident'];
+    const safe = {};
+    for (const k of ALLOWED) {
+      if (record[k] === undefined) continue;
+      safe[k] = record[k];
+    }
+    safe.updatedAt = new Date().toISOString();
+    try {
+      // Full overwrite, not merge: a merge would deep-merge lastIncident and
+      // carry an earlier incident's resolvedAt into a new, unresolved one.
+      await db.collection('meta').doc('health').set(stripUndefined(safe));
+      return true;
+    } catch (e) {
+      console.error(`[FirestoreSync] publishHealth failed: ${e.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * Playback events of the last `days` days from dailyEvents, oldest first.
+   * Used to rebuild a local playback log that was lost (see PlaybackLogger).
+   */
+  async fetchRecentEvents(days = 60) {
+    const db = this._initFirestore();
+    if (!db) return [];
+    const { DateTime } = require('luxon');
+    const since = DateTime.now().setZone(this._timezone).minus({ days }).toISODate();
+    const snap = await db.collection('dailyEvents').get();
+    const out = [];
+    snap.forEach((doc) => {
+      if (String(doc.id) < since) return;
+      const data = doc.data() || {};
+      for (const e of Array.isArray(data.events) ? data.events : []) {
+        if (e && e.prayer) out.push({ ...e, date: e.date || doc.id });
+      }
+    });
+    out.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    return out;
+  }
+
+  /**
    * Publish the nightly dependency auto-fix outcome. Same allow-listed shape as
    * publishBuildInfo: a failed security run needs somewhere to surface other
    * than a pm2 log line nobody reads.

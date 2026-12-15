@@ -11,6 +11,11 @@ function makeFakeFs(initial = {}) {
       return store.get(p);
     },
     writeFileSync: (p, contents) => { store.set(p, contents); },
+    renameSync: (from, to) => {
+      if (!store.has(from)) { const e = new Error(`ENOENT: ${from}`); e.code = 'ENOENT'; throw e; }
+      store.set(to, store.get(from));
+      store.delete(from);
+    },
     unlinkSync: (p) => { store.delete(p); },
     mkdirSync: () => {},
     _store: store,

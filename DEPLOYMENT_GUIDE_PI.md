@@ -303,6 +303,24 @@ You should see:
 > `✅ Today's Prayer Times...`
 > `🔊 Local Audio Server running at http://<PI_IP>:3001/audio/`
 
+### Post-adhan verifier
+
+Every prayer is checked at T+3 min. A healthy day logs one line per prayer:
+
+> `🔎 Verify Isha (check 1): played [PLAYING]` then `✅ Verified: Isha played.`
+
+When an Adhan did not play, the verifier logs the cause and the fix, re-casts
+inside the prayer window, and pushes each step to subscribed phones
+(`⚠️ … did not play` → `✅ … recovered`, or `❌ … missed` with a hint). The
+same outcome is published to Firestore `meta/health` and shown as a red/amber
+banner on the dashboard. A host check runs every 15 min and alerts on low disk
+days before it can break an encode. Tunables are in `media-caster/.env.example`.
+
+Docker containers on the Pi must rotate their logs. Unrotated json logs filled
+the disk on 2026-12-14, and every Adhan that day failed to encode. Give each
+compose service a `logging:` block (`max-size: "50m"`, `max-file: "3"`) and
+keep `DISK_GUARD_DOCKER_LOG_MAX_MB` set as a safety net.
+
 ## Troubleshooting
 
 - **Wrong IP**: If the cast URL shows `127.0.0.1` or wrong IP, ensure `HOST_IP=192.168.1.PI_IP` is set in `.env`.

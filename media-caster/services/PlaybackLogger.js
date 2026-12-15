@@ -4,36 +4,95 @@ const { DateTime } = require('luxon');
 
 const MAX_FILE_SIZE = 1024 * 1024; // 1 MB rotation threshold
 
+/**
+ * Writes `content` to `filePath` via a temp file and rename, so a failed write
+ * (ENOSPC, crash) leaves the previous file intact. A plain writeFileSync
+ * truncates first: on 2026-12-14 a full disk turned playback_log.json and
+ * build-info.json into 0-byte files and wiped 129 days of local history.
+ */
+function atomicWriteFileSync(filePath, content) {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content);
+    fs.renameSync(tmp, filePath);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* tmp may not exist */ }
+    throw e;
+  }
+}
+
 class PlaybackLogger {
   constructor(dataDir, timezone = 'America/Los_Angeles') {
     this.dataDir = dataDir;
     this.timezone = timezone;
     this.logFilePath = path.join(dataDir, 'playback_log.json');
     this.pendingEvents = new Map(); // key: "YYYY-MM-DD:Prayer" -> partial event
+    // Finalized records not yet on disk (a write failed), keyed "date:prayer"
+    // (prayer lower-cased). Queries include them, so the verifier and the
+    // Firestore sync still see a failure that the disk could not take.
+    this._unflushed = new Map();
+    // { code, message, at } of the last failed write, null once a write succeeds.
+    this.lastWriteError = null;
 
-    fs.mkdirSync(dataDir, { recursive: true });
-    this._ensureFile();
+    // Never throw from the constructor: boot.js builds this at module load, so
+    // a full disk here would crash-loop the whole caster before any prayer.
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      this._ensureFile();
+    } catch (e) {
+      this._noteWriteError(e);
+      console.error(`[PlaybackLogger] Could not initialise ${this.logFilePath}: ${e.message}`);
+    }
   }
 
   _ensureFile() {
     if (!fs.existsSync(this.logFilePath)) {
-      fs.writeFileSync(this.logFilePath, JSON.stringify({ version: 1, events: [] }, null, 2));
+      atomicWriteFileSync(this.logFilePath, JSON.stringify({ version: 1, events: [] }, null, 2));
     }
   }
 
+  /**
+   * Reads the persisted log. An unreadable file is set aside (when it has
+   * content) rather than overwritten, and the caller gets an empty log; the
+   * next successful write replaces it.
+   */
   _readLog() {
+    let raw;
     try {
-      return JSON.parse(fs.readFileSync(this.logFilePath, 'utf8'));
+      raw = fs.readFileSync(this.logFilePath, 'utf8');
     } catch {
-      const fresh = { version: 1, events: [] };
-      fs.writeFileSync(this.logFilePath, JSON.stringify(fresh, null, 2));
-      return fresh;
+      return { version: 1, events: [] };
     }
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.events)) return parsed;
+    } catch { /* fall through */ }
+    if (raw && raw.length > 0) {
+      const aside = `${this.logFilePath}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(this.logFilePath, aside);
+        console.error(`[PlaybackLogger] Unreadable playback log moved aside to ${path.basename(aside)}.`);
+      } catch (_) { /* leave it; the next atomic write replaces it */ }
+    }
+    return { version: 1, events: [] };
   }
 
   _writeLog(data) {
     this._rotateIfNeeded();
-    fs.writeFileSync(this.logFilePath, JSON.stringify(data, null, 2));
+    atomicWriteFileSync(this.logFilePath, JSON.stringify(data, null, 2));
+  }
+
+  _noteWriteError(e) {
+    this.lastWriteError = {
+      code: (e && e.code) || null,
+      message: (e && e.message) || String(e),
+      at: new Date().toISOString(),
+    };
+  }
+
+  /** True when the log is empty on disk and in memory (fresh install or data loss). */
+  isEmpty() {
+    return this._readLog().events.length === 0 && this._unflushed.size === 0;
   }
 
   _rotateIfNeeded() {
@@ -50,12 +109,12 @@ class PlaybackLogger {
         const existing = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
         const current = this._readLog();
         existing.events = existing.events.concat(current.events);
-        fs.writeFileSync(archivePath, JSON.stringify(existing, null, 2));
+        atomicWriteFileSync(archivePath, JSON.stringify(existing, null, 2));
       } else {
         fs.copyFileSync(this.logFilePath, archivePath);
       }
 
-      fs.writeFileSync(this.logFilePath, JSON.stringify({ version: 1, events: [] }, null, 2));
+      atomicWriteFileSync(this.logFilePath, JSON.stringify({ version: 1, events: [] }, null, 2));
     } catch (e) {
       console.error(`[PlaybackLogger] Rotation error: ${e.message}`);
     }
@@ -272,10 +331,19 @@ class PlaybackLogger {
     if (ev) {
       ev.auditResult = passed ? 'PASS' : 'FAIL';
       if (!passed) ev.recoveryAttempts = (ev.recoveryAttempts || 0) + 1;
-    } else {
-      // Audit for an event already finalized -- update the last matching event in the log
+      return;
+    }
+    // Audit for an event already finalized: update that row (in memory or on disk).
+    const today = this._now().toISODate();
+    const unflushed = this._unflushed.get(this._rowKey(today, prayer));
+    if (unflushed) {
+      unflushed.auditResult = passed ? 'PASS' : 'FAIL';
+      if (!passed) unflushed.recoveryAttempts = (unflushed.recoveryAttempts || 0) + 1;
+      this.flushPending();
+      return;
+    }
+    try {
       const log = this._readLog();
-      const today = this._now().toISODate();
       for (let i = log.events.length - 1; i >= 0; i--) {
         if (log.events[i].date === today && log.events[i].prayer === prayer) {
           log.events[i].auditResult = passed ? 'PASS' : 'FAIL';
@@ -284,7 +352,52 @@ class PlaybackLogger {
           break;
         }
       }
+    } catch (e) {
+      this._noteWriteError(e);
+      console.error(`[PlaybackLogger] Could not record the ${prayer} audit result: ${e.message}`);
     }
+  }
+
+  /**
+   * Marks today's in-flight event for `prayer` as a recovery attempt, so its
+   * completion is recorded as RECOVERED rather than PLAYED.
+   */
+  markRecoveryAttempt(prayer) {
+    const ev = this.pendingEvents.get(this._eventKey(this._now().toISODate(), prayer));
+    if (ev) ev.recoveryAttempts = Math.max(1, (ev.recoveryAttempts || 0) + 1);
+  }
+
+  /**
+   * Records `prayer` as FAILED for today when nothing at all exists for it
+   * (no in-flight event and no finalized row): a trigger that never ran, or a
+   * run that died before it could log. Never overwrites an existing row.
+   * Returns true when a row was written (or queued, if the disk refused it).
+   */
+  recordMissed(prayer, scheduledTime, reason) {
+    const date = this._now().toISODate();
+    if (this.pendingEvents.has(this._eventKey(date, prayer))) return false;
+    if (this.getEvent(prayer, date)) return false;
+    this._unflushed.set(this._rowKey(date, prayer), {
+      date,
+      prayer,
+      scheduledTime: scheduledTime || null,
+      triggerTime: null,
+      playbackStartTime: null,
+      completedTime: null,
+      status: 'FAILED',
+      triggerLatencyMs: null,
+      recoveryAttempts: 0,
+      auditResult: 'FAIL',
+      failureReason: reason || 'MISSED',
+      usedFallback: false,
+      deviceName: null,
+    });
+    this.flushPending();
+    return true;
+  }
+
+  _rowKey(date, prayer) {
+    return `${date}:${String(prayer).toLowerCase()}`;
   }
 
   _finalizeEvent(key) {
@@ -298,16 +411,66 @@ class PlaybackLogger {
     delete record._prePlayStart;
     delete record._castConnectStart;
 
-    const log = this._readLog();
-    // One canonical finalized row per (date, prayer) — prevents duplicate triggers
-    // (e.g. scheduleToday run twice) from creating multiple dashboard rows.
-    const pKey = String(record.prayer).toLowerCase();
-    log.events = log.events.filter(
-      e => !(e.date === record.date && String(e.prayer).toLowerCase() === pKey),
-    );
-    log.events.push(record);
-    this._writeLog(log);
     this.pendingEvents.delete(key);
+    this._unflushed.set(this._rowKey(record.date, record.prayer), record);
+    // Never throws: this runs inside the cast flow, and a throw here is what
+    // left today's runs stuck (activeRuns never released) on 2026-12-14.
+    this.flushPending();
+  }
+
+  /**
+   * Writes every finalized-but-unwritten record to disk, one canonical row per
+   * (date, prayer) so duplicate triggers never create duplicate dashboard rows.
+   * Returns true when nothing is left in memory. On a failed write the records
+   * stay queued (queries still see them) and the error is kept in
+   * lastWriteError; call again once the disk has room.
+   */
+  flushPending() {
+    if (this._unflushed.size === 0) return true;
+    try {
+      const log = this._readLog();
+      for (const record of this._unflushed.values()) {
+        const pKey = String(record.prayer).toLowerCase();
+        log.events = log.events.filter(
+          e => !(e.date === record.date && String(e.prayer).toLowerCase() === pKey),
+        );
+        log.events.push(record);
+      }
+      this._writeLog(log);
+      this._unflushed.clear();
+      this.lastWriteError = null;
+      return true;
+    } catch (e) {
+      this._noteWriteError(e);
+      console.error(
+        `[PlaybackLogger] Could not write ${this._unflushed.size} event(s) (${e.code || e.message}); kept in memory, will retry.`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Merges `events` (e.g. restored from Firestore) into the log, skipping any
+   * (date, prayer) that already has a row here or in a monthly archive.
+   * Idempotent. Returns the number added.
+   */
+  importEvents(events) {
+    if (!Array.isArray(events) || events.length === 0) return 0;
+    const log = this._readLog();
+    const have = new Set(this.getAllEvents().map((e) => this._rowKey(e.date, e.prayer)));
+    let added = 0;
+    for (const e of events) {
+      if (!e || !e.date || !e.prayer) continue;
+      const k = this._rowKey(e.date, e.prayer);
+      if (have.has(k)) continue;
+      have.add(k);
+      log.events.push(e);
+      added++;
+    }
+    if (added === 0) return 0;
+    log.events.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    this._writeLog(log);
+    return added;
   }
 
   // --- Query Methods ---
@@ -318,10 +481,17 @@ class PlaybackLogger {
     this._writeLog(log);
   }
 
+  /** Persisted rows with any unwritten records overlaid (same date + prayer replaced). */
+  _currentEvents() {
+    const events = this._readLog().events;
+    if (this._unflushed.size === 0) return [...events];
+    const merged = events.filter((e) => !this._unflushed.has(this._rowKey(e.date, e.prayer)));
+    return merged.concat([...this._unflushed.values()]);
+  }
+
   getAllEvents() {
-    const log = this._readLog();
     // Also include events from archives
-    const allEvents = [...log.events];
+    const allEvents = this._currentEvents();
     try {
       const files = fs.readdirSync(this.dataDir)
         .filter(f => f.startsWith('playback_log_') && f.endsWith('.json'))
@@ -336,8 +506,23 @@ class PlaybackLogger {
 
   getTodayEvents() {
     const today = this._now().toISODate();
-    const log = this._readLog();
-    return log.events.filter(e => e.date === today);
+    return this._currentEvents().filter(e => e.date === today);
+  }
+
+  /** The finalized row for `prayer` on `date` (default today), or null. */
+  getEvent(prayer, date = this._now().toISODate()) {
+    const unflushed = this._unflushed.get(this._rowKey(date, prayer));
+    if (unflushed) return unflushed;
+    const p = String(prayer).toLowerCase();
+    const rows = this._readLog().events.filter(
+      (e) => e.date === date && String(e.prayer).toLowerCase() === p,
+    );
+    return rows.length ? rows[rows.length - 1] : null;
+  }
+
+  /** Today's in-flight (not yet finalized) event for `prayer`, or null. */
+  getPendingEvent(prayer) {
+    return this.pendingEvents.get(this._eventKey(this._now().toISODate(), prayer)) || null;
   }
 
   getDateRange(startDate, endDate) {
