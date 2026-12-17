@@ -42,27 +42,112 @@ class MediaService {
     fs.writeFileSync(filePath, buffer);
   }
 
+  // --- Adhan video weather layer ----------------------------------------------
+  // The Adhan video is the dashboard still plus an optional weather layer: a
+  // procedural mask whose luma brightens the still pixel by pixel (lut2 on the
+  // luma plane only; chroma passes through untouched).
+  //
+  // Two traps, both of which shipped once:
+  //  - Black in a yuv420p mask is luma 16, not 0. A plain `x+y` therefore lifted
+  //    EVERY pixel by 16 even where the mask was "empty", which washed out every
+  //    cast, clear weather included. Each layer's luma expression subtracts that
+  //    floor, and clear weather skips the layer entirely.
+  //  - The old fog layer ran `scroll` over a texture that does not tile, so the
+  //    wrap point showed as a hard vertical seam sweeping right to left, and its
+  //    noise was re-rolled every frame (`allf=t`), so the haze boiled. Fog is now
+  //    a static, smooth texture twice the frame width, panned by a `crop` that
+  //    never wraps.
+
+  /** Fog drifts back and forth over this period; ~13 px/s at its fastest. */
+  static FOG_DRIFT_PERIOD_SEC = 300;
+  /** Densest fog blends a pixel this far toward video white (235). */
+  static FOG_MAX_DENSITY = 0.18;
+
   /**
-   * Encodes a static image and audio into a lopped MP4 video via fluent-ffmpeg
-   * Restores Phase 16 High-Fidelity Weather Filters (Rain/Snow/Fog)
+   * Fog mask: low-resolution static noise, smoothed and upscaled into soft cloud
+   * patches on a 2560x800 strip, then a 1280-wide window pans across it on a
+   * sine, so it never reaches an edge and never wraps. Luma spans ~94..156, which
+   * FOG_LUMA_EXPR maps to a 0..1 density.
+   */
+  static get FOG_MASK() {
+    const P = MediaService.FOG_DRIFT_PERIOD_SEC;
+    return 'color=gray:s=48x15,noise=all_seed=4242:c0s=100:c0f=u,' +
+      'scale=320:100:flags=bicubic,gblur=sigma=6,scale=2560:800:flags=bicubic,' +
+      `crop=1280:800:x='640+640*sin(2*PI*t/${P})':y=0`;
+  }
+
+  /**
+   * Real fog pulls everything toward a pale, even tone: darks lift most and white
+   * stays white, so the baked-in text keeps its contrast. Commas are quoted for
+   * the filtergraph parser by the caller.
+   */
+  static get FOG_LUMA_EXPR() {
+    return `x+max(235-x,0)*${MediaService.FOG_MAX_DENSITY}*clip((y-100)/50,0,1)`;
+  }
+
+  /** Rain/snow masks are noise on black: only what rises above the 16 floor adds light. */
+  static NOISE_LUMA_EXPR = 'x+max(y-16,0)';
+
+  /**
+   * Weather layer for a WMO code, or null for none (clear and every code without
+   * an effect). `kind` is for logging and tests.
+   */
+  static weatherLayer(weatherCode) {
+    if (weatherCode >= 51 && weatherCode <= 67) {
+      return {
+        kind: 'rain',
+        mask: 'color=black:s=1280x800,noise=alls=100:allf=t+u,dblur=90:60',
+        luma: MediaService.NOISE_LUMA_EXPR,
+      };
+    }
+    if (weatherCode >= 71 && weatherCode <= 77) {
+      return {
+        kind: 'snow',
+        mask: 'color=black:s=1280x800,noise=alls=100:allf=t+u,scale=64:40:flags=neighbor,' +
+          'scale=1280:800:flags=neighbor,gblur=15,setpts=4.0*PTS',
+        luma: MediaService.NOISE_LUMA_EXPR,
+      };
+    }
+    if (weatherCode >= 45 && weatherCode <= 48) {
+      return { kind: 'fog', mask: MediaService.FOG_MASK, luma: MediaService.FOG_LUMA_EXPR };
+    }
+    return null;
+  }
+
+  /**
+   * complexFilter for encodeVideoFromImageAndAudio: input 0 is the looped still,
+   * input 1 the Adhan audio; produces [v] and [a].
+   */
+  static buildAdhanVideoFilters(weatherCode = 0) {
+    const base = '[0:v]scale=1280:800,setsar=1,format=yuv420p';
+    // 1.5s silent lead-in absorbs Chromecast initial buffering (fixes audio chop + black flash)
+    const audio = '[1:a]adelay=1500|1500[a]';
+    const layer = MediaService.weatherLayer(weatherCode);
+    if (!layer) {
+      return { kind: 'clear', complexFilter: [`${base}[v]`, audio] };
+    }
+    return {
+      kind: layer.kind,
+      complexFilter: [
+        `${base}[base]`,
+        `${layer.mask},format=yuv420p[mask]`,
+        `[base][mask]lut2=c0='${layer.luma}':c1='x':c2='x',format=yuv420p[v]`,
+        audio,
+      ],
+    };
+  }
+
+  /**
+   * Encodes a static image and audio into an MP4 video via fluent-ffmpeg, with the
+   * weather layer for `weatherCode` (see buildAdhanVideoFilters).
    * Returns an object { promise, abort } for timeout management
    */
   encodeVideoFromImageAndAudio(imagePath, audioPath, outputVideoPath, weatherCode = 0) {
     console.log(`🎬 Encoding Video: ${path.basename(outputVideoPath)} (Weather Code: ${weatherCode})...`);
-    
-    // Select Procedural Weather Filter (from legacy Phase 16 Master Bake)
-    let weatherFilter = 'color=black:s=1280x800'; // Default constant black block (Clear)
-    
-    if (weatherCode >= 51 && weatherCode <= 67) {
-        console.log('🌧️  Applying RAIN procedural filter...');
-        weatherFilter = 'color=black:s=1280x800,noise=alls=100:allf=t+u,dblur=90:60';
-    } else if (weatherCode >= 71 && weatherCode <= 77) {
-        console.log('❄️  Applying SNOW procedural filter...');
-        weatherFilter = 'color=black:s=1280x800,noise=alls=100:allf=t+u,scale=64:40:flags=neighbor,scale=1280:800:flags=neighbor,gblur=15,setpts=4.0*PTS';
-    } else if (weatherCode >= 45 && weatherCode <= 48) {
-        console.log('≡  Applying FOG procedural filter...');
-        weatherFilter = 'color=black:s=1280x800,noise=alls=100:allf=t+u,scale=32:20:flags=neighbor,scale=1280:800:flags=neighbor,boxblur=50,scroll=h=0.03';
-    }
+
+    const { kind, complexFilter } = MediaService.buildAdhanVideoFilters(weatherCode);
+    const icon = { rain: '🌧️ ', snow: '❄️ ', fog: '≡ ' }[kind];
+    if (icon) console.log(`${icon} Applying ${kind.toUpperCase()} procedural filter...`);
 
     let command;
     const promise = new Promise((resolve, reject) => {
@@ -70,13 +155,7 @@ class MediaService {
         .input(imagePath)
         .inputOptions(['-loop 1'])
         .input(audioPath)
-        .complexFilter([
-          '[0:v]scale=1280:800,setsar=1,format=yuv420p[base]',
-          `${weatherFilter},format=yuv420p[mask]`,
-          '[base][mask]lut2=c0=\'x+y\':c1=\'x\':c2=\'x\',format=yuv420p[v]',
-          // 1.5s silent lead-in absorbs Chromecast initial buffering (fixes audio chop + black flash)
-          '[1:a]adelay=1500|1500[a]'
-        ])
+        .complexFilter(complexFilter)
         .outputOptions([
           '-map [v]',
           '-map [a]',
