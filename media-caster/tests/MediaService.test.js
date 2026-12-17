@@ -124,6 +124,61 @@ describe('MediaService', () => {
     expect(MediaService.getEncodingTimeoutMs('Fajr', 400)).toBe(25 * 60 * 1000);
   });
 
+  describe('adhan video weather layer', () => {
+    const graph = (code) => MediaService.buildAdhanVideoFilters(code).complexFilter.join(';');
+    // The luma expressions use only x, y, numbers, max() and clip(), so they
+    // evaluate as JS: check what they do to real pixel values.
+    const lumaFn = (expr) => new Function('x', 'y', 'max', 'clip', `return ${expr};`);
+    const clip = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const evalLuma = (expr, x, y) => lumaFn(expr)(x, y, Math.max, clip);
+
+    it.each([0, 1, 3, 80, 95])('passes the still through untouched for code %i', (code) => {
+      const g = graph(code);
+      expect(MediaService.buildAdhanVideoFilters(code).kind).toBe('clear');
+      expect(g).toContain('[0:v]scale=1280:800,setsar=1,format=yuv420p[v]');
+      expect(g).not.toContain('lut2');
+      expect(g).not.toContain('[mask]');
+    });
+
+    it.each([[45, 'fog'], [48, 'fog'], [61, 'rain'], [73, 'snow']])(
+      'code %i gets the %s layer', (code, kind) => {
+        expect(MediaService.buildAdhanVideoFilters(code).kind).toBe(kind);
+      });
+
+    // `color=black` is luma 16 in yuv420p, so a bare x+y brightened every pixel.
+    it.each([45, 61, 73])('never adds the mask black floor (code %i)', (code) => {
+      const g = graph(code);
+      expect(g).not.toContain("c0='x+y'");
+      const expr = MediaService.weatherLayer(code).luma;
+      expect(evalLuma(expr, 16, 16)).toBeCloseTo(16);   // black over an empty mask stays black
+      expect(evalLuma(expr, 120, 16)).toBeCloseTo(120);
+    });
+
+    it('fog drifts a static texture without wrapping (no seam, no flicker)', () => {
+      const g = graph(45);
+      expect(g).not.toContain('scroll');        // wrapping a non-tiling texture drew a moving seam
+      expect(g).not.toMatch(/allf=t|c0f=t/);    // per-frame noise made the haze boil
+      expect(g).toMatch(/crop=1280:800:x='640\+640\*sin\(2\*PI\*t\/\d+\)':y=0/);
+      expect(g).toContain('scale=2560:800');    // twice the frame, so the pan never runs off the edge
+    });
+
+    it('fog keeps white text white and lifts darks by at most FOG_MAX_DENSITY', () => {
+      const expr = MediaService.FOG_LUMA_EXPR;
+      const D = MediaService.FOG_MAX_DENSITY;
+      expect(evalLuma(expr, 235, 150)).toBeCloseTo(235);          // text under the densest fog
+      expect(evalLuma(expr, 16, 94)).toBeCloseTo(16);             // thinnest fog: no change
+      expect(evalLuma(expr, 16, 156)).toBeCloseTo(16 + 219 * D);  // densest fog over black
+      expect(D).toBeLessThanOrEqual(0.25);
+    });
+
+    it('encodes with the graph the builder produces', () => {
+      service.encodeVideoFromImageAndAudio('img.jpg', 'aud.mp3', 'out.mp4', 45);
+      const call = ffmpeg.mock.results[0].value;
+      expect(call.complexFilter).toHaveBeenCalledWith(MediaService.buildAdhanVideoFilters(45).complexFilter);
+      expect(call.outputOptions.mock.calls[0][0]).toEqual(expect.arrayContaining(['-map [v]', '-map [a]']));
+    });
+  });
+
   describe('sunrise clip', () => {
     const graph = (opts) => MediaService.buildSunriseFilters(opts).complexFilter.join('\n');
 
