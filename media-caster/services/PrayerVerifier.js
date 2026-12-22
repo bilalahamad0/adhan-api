@@ -26,7 +26,7 @@
 
 const fsDefault = require('fs');
 const path = require('path');
-const nodeSchedule = require('node-schedule');
+const jobScheduler = require('./JobScheduler');
 const { DateTime } = require('luxon');
 
 const PLAYING_STATES = new Set(['PLAYING', 'BUFFERING', 'DUA', 'COMPLETED']);
@@ -80,7 +80,7 @@ class PrayerVerifier {
     log = (m) => console.log(`[${new Date().toLocaleTimeString()}] ${m}`),
     exec = null,
     fs = fsDefault,
-    schedule = nodeSchedule,
+    schedule = jobScheduler,
     nowFn = null,
     verifyAfterMs = envMs(process.env.VERIFY_AFTER_SEC, 3 * 60 * 1000),
     recheckMs = envMs(process.env.VERIFY_RECHECK_SEC, 4 * 60 * 1000),

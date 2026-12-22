@@ -1,4 +1,4 @@
-const schedule = require('node-schedule');
+const schedule = require('../services/JobScheduler');
 const { DateTime } = require('luxon');
 const CoreScheduler = require('../services/CoreScheduler');
 

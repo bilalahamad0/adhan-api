@@ -1,7 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const { DateTime } = require('luxon');
-const schedule = require('node-schedule');
+const schedule = require('./services/JobScheduler');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const BuildManager = require('./services/BuildManager');

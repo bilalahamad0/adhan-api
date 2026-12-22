@@ -661,7 +661,7 @@ async function bootSystem() {
   }
 
   // Daily refresh at civil midnight in prayer timezone (avoids OS-local vs TIMEZONE skew around DST).
-  const schedule = require('node-schedule');
+  const schedule = require('./services/JobScheduler');
   const dailyScheduleRule = new schedule.RecurrenceRule();
   dailyScheduleRule.hour = 0;
   dailyScheduleRule.minute = 0;
