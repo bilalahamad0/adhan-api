@@ -116,8 +116,8 @@ jest.mock('canvas', () => ({
   registerFont: jest.fn(),
 }));
 
-// Mock node-schedule
-jest.mock('node-schedule', () => ({
+// Mock JobScheduler
+jest.mock('./services/JobScheduler', () => ({
   scheduleJob: jest.fn(),
 }));
 

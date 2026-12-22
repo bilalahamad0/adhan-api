@@ -1,4 +1,4 @@
-const schedule = require('node-schedule');
+const schedule = require('./JobScheduler');
 const { DateTime } = require('luxon');
 const path = require('path');
 const fs = require('fs');

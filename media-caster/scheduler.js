@@ -1,4 +1,4 @@
-const schedule = require('node-schedule');
+const schedule = require('./services/JobScheduler');
 const axios = require('axios');
 require('events').EventEmitter.defaultMaxListeners = 25;
 const fs = require('fs');

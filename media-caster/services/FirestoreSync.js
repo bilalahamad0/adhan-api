@@ -177,7 +177,7 @@ class FirestoreSync {
    */
   async scheduleNextDayPublish(now) {
     const { DateTime } = require('luxon');
-    const schedule = require('node-schedule');
+    const schedule = require('./JobScheduler');
     const at = now || DateTime.now().setZone(this._timezone);
     const tomorrowIso = at.plus({ days: 1 }).toISODate();
     if (this._nextDayPublishJob) this._nextDayPublishJob.cancel();

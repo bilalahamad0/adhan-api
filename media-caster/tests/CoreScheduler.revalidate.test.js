@@ -1,7 +1,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const schedule = require('node-schedule');
+const schedule = require('../services/JobScheduler');
 const { DateTime } = require('luxon');
 const CoreScheduler = require('../services/CoreScheduler');
 const PrayerScheduleStore = require('../services/PrayerScheduleStore');
