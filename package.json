@@ -21,16 +21,20 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
-    "@jest/globals": "^30.3.0",
+    "@jest/globals": "^30.5.2",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.5",
     "globals": "^17.4.0",
-    "jest": "^30.3.0",
+    "jest": "^30.5.2",
     "prettier": "^3.8.1"
   },
   "overrides": {
     "follow-redirects": "^1.16.3",
+    "glob": "^15.0.9",
+    "test-exclude": {
+      "minimatch": "^11.0.19"
+    },
     "@istanbuljs/load-nyc-config": {
       "js-yaml": "4.3.2"
     }
