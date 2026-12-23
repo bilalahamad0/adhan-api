@@ -1,0 +1,55 @@
+rules_version = '2';
+
+// Firestore rules for the Adhan dashboard (project adhan-79908).
+// Deploy with: firebase deploy --only firestore:rules
+//
+// The dashboard is a static page with no sign-in, so request.auth is always
+// null. dailyMetrics, dailyEvents and meta are public, read-only data.
+// pushSubscriptions is written by browsers (notifications.js) and read only by
+// the Pi through the Admin SDK, which bypasses these rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /dailyMetrics/{doc} { allow read: if true; }
+    match /dailyEvents/{doc} { allow read: if true; }
+    match /meta/{doc} { allow read: if true; }
+
+    // An https URL on a browser push service. Keep in step with PUSH_HOSTS and
+    // PUSH_HOST_SUFFIXES in media-caster/services/PushNotifier.js, which checks
+    // again before it sends.
+    function isPushServiceEndpoint(url) {
+      return url is string
+        && url.size() <= 1024
+        && url.matches('https://(fcm\\.googleapis\\.com|([a-z0-9-]+\\.)+push\\.apple\\.com|([a-z0-9-]+\\.)+push\\.services\\.mozilla\\.com|([a-z0-9-]+\\.)+notify\\.windows\\.com)/[!-~]+');
+    }
+
+    // The document notifications.js writes: { endpoint, keys: { p256dh, auth },
+    // ua, updatedAt }, stored under the first 32 hex characters of
+    // sha256(endpoint). Tying the id to the endpoint means one document per
+    // endpoint, and a document cannot be repointed at a different URL.
+    // toHexString() is upper-case and the dashboard's ids are lower-case, hence
+    // lower(): without it every real subscription is rejected.
+    function isValidSubscription(id, d) {
+      return d.keys().hasOnly(['endpoint', 'keys', 'ua', 'updatedAt'])
+        && d.keys().hasAll(['endpoint', 'keys'])
+        && isPushServiceEndpoint(d.endpoint)
+        && id == hashing.sha256(d.endpoint).toHexString().lower()[0:32]
+        && d['keys'] is map
+        && d['keys'].keys().hasOnly(['p256dh', 'auth'])
+        && d['keys'].keys().hasAll(['p256dh', 'auth'])
+        && d['keys'].p256dh is string && d['keys'].p256dh.size() <= 256
+        && d['keys'].auth is string && d['keys'].auth.size() <= 128
+        && (!('ua' in d) || (d.ua is string && d.ua.size() <= 1024))
+        && (!('updatedAt' in d) || d.updatedAt is timestamp
+            || (d.updatedAt is string && d.updatedAt.size() <= 40));
+    }
+
+    match /pushSubscriptions/{id} {
+      allow create, update: if isValidSubscription(id, request.resource.data);
+      // Turning alerts off deletes the device's document. Ids are 128 bits of a
+      // hash and cannot be listed, so only a device that knows its own endpoint
+      // can name one.
+      allow delete: if true;
+      // No read rule: reads and lists are denied.
+    }
+  }
+}

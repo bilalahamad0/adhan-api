@@ -18,6 +18,40 @@
 
 const DASHBOARD_URL = 'https://bilalahamad0.github.io/adhan-api/dashboard.html';
 
+// The browser push services. The dashboard has no sign-in, so anyone can write
+// a document to `pushSubscriptions` and the stored endpoint is untrusted input:
+// without this check the Pi would POST to whatever URL a stranger stored.
+// Keep in step with isPushServiceEndpoint() in firestore.rules.
+const PUSH_HOSTS = ['fcm.googleapis.com'];
+const PUSH_HOST_SUFFIXES = [
+  '.push.apple.com', // Safari, and every browser on iOS
+  '.push.services.mozilla.com', // Firefox
+  '.notify.windows.com', // Edge
+];
+const MAX_ENDPOINT_LENGTH = 1024;
+
+/**
+ * Returns the endpoint in canonical form when it is an https URL on a browser
+ * push service, else null. Callers send to the returned string, not the stored
+ * one: web-push parses with the legacy `url.parse`, which can read a different
+ * host out of a crafted URL than the parser that checked it here.
+ * @param {unknown} endpoint
+ * @returns {string|null}
+ */
+function normalizePushEndpoint(endpoint) {
+  if (typeof endpoint !== 'string' || endpoint.length > MAX_ENDPOINT_LENGTH) return null;
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch (_) {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
+  const host = url.hostname.toLowerCase();
+  const allowed = PUSH_HOSTS.includes(host) || PUSH_HOST_SUFFIXES.some((s) => host.endsWith(s));
+  return allowed ? url.href : null;
+}
+
 class PushNotifier {
   constructor(serviceKeyBase64, opts = {}) {
     this._serviceKeyBase64 = serviceKeyBase64;
@@ -111,12 +145,18 @@ class PushNotifier {
 
       let sent = 0;
       let pruned = 0;
+      let skipped = 0;
       await Promise.all(snap.docs.map(async (doc) => {
         const sub = doc.data();
         if (!sub || !sub.endpoint || !sub.keys) return;
+        const endpoint = normalizePushEndpoint(sub.endpoint);
+        if (!endpoint) {
+          skipped += 1;
+          return;
+        }
         try {
           await this._webpush.sendNotification(
-            { endpoint: sub.endpoint, keys: sub.keys },
+            { endpoint, keys: sub.keys },
             payload,
             { TTL: 600 },
           );
@@ -132,6 +172,9 @@ class PushNotifier {
       }));
 
       console.log(`[PushNotifier] ${label}: pushed to ${sent} device(s)${pruned ? `, pruned ${pruned} expired` : ''}.`);
+      if (skipped) {
+        console.warn(`[PushNotifier] ${label}: skipped ${skipped} subscription(s) whose endpoint is not a browser push service.`);
+      }
       return sent;
     } catch (e) {
       console.error(`[PushNotifier] ${label} send error (non-fatal):`, e.message);
@@ -141,3 +184,4 @@ class PushNotifier {
 }
 
 module.exports = PushNotifier;
+module.exports.normalizePushEndpoint = normalizePushEndpoint;
